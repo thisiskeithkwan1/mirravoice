@@ -291,7 +291,7 @@ export default function App() {
                     }
                     setScreen(item.id);
                   }}
-                  className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
                     active
                       ? 'bg-white text-[#0B0C0F]'
                       : 'text-slate-400 hover:text-white'
@@ -308,7 +308,7 @@ export default function App() {
             type="button"
             onClick={() => setShowSettingsModal(true)}
             aria-label="Studio Settings"
-            className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-[#13151B] px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-white/20 hover:text-white"
+            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-white/10 bg-[#13151B] px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-white/20 hover:text-white"
           >
             <Settings className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">API / Keys</span>

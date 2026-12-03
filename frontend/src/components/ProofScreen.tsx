@@ -172,7 +172,10 @@ export const ProofScreen: React.FC<ProofScreenProps> = ({
             Practice Streak
           </div>
           <div className="mt-2 font-mono-studio text-2xl font-bold text-white">
-            {progress.streakDays} <span className="text-sm font-normal text-slate-500">days</span>
+            {progress.streakDays}{' '}
+            <span className="text-sm font-normal text-slate-500">
+              {progress.streakDays === 1 ? 'day' : 'days'}
+            </span>
           </div>
           <div className="mt-2 text-xs text-slate-500">
             {commitment ? `Daily goal: ${commitment.dailyTime}` : '10 min/day target'}

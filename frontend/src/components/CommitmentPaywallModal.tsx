@@ -48,7 +48,11 @@ export const CommitmentPaywallModal: React.FC<CommitmentPaywallModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-md">
+    <div
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-md"
+    >
       <div className="relative w-full max-w-lg overflow-hidden rounded-3xl border border-white/15 bg-[#13151B] shadow-2xl">
         <button
           type="button"
