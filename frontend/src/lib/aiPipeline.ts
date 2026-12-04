@@ -111,19 +111,18 @@ export async function runDiagnosisPipeline(params: {
     const putUrl = upload_url.startsWith('http') ? upload_url : `${base}${upload_url}`;
     const putRes = await fetch(putUrl, {
       method: 'PUT',
-      headers: { 'Content-Type': blob.type || 'audio/webm' },
       body: blob,
     });
-    if (!putRes.ok) throw new Error('Audio upload failed');
+    if (!putRes.ok) throw new Error(`Audio upload failed (${putRes.status})`);
 
     const diagRes = await fetch(`${base}/api/v1/sessions/${session_id}/diagnose`, {
       method: 'POST',
     });
-    if (!diagRes.ok) throw new Error('Diagnosis trigger failed');
+    if (!diagRes.ok) throw new Error(`Diagnosis trigger failed (${diagRes.status})`);
 
-    // Poll until diagnosed
-    for (let i = 0; i < 30; i++) {
-      await new Promise((r) => setTimeout(r, 700));
+    // Poll until diagnosed (up to 45s for ffmpeg + Gemini multimodal)
+    for (let i = 0; i < 45; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
       const pollRes = await fetch(`${base}/api/v1/sessions/${session_id}`);
       const data = await pollRes.json();
       if (data.status === 'diagnosed' && data.diagnosis) {

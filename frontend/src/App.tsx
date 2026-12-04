@@ -26,6 +26,7 @@ export default function App() {
   const [processingStage, setProcessingStage] = useState('Analyzing your pitch…');
   const [isSynthesizing, setIsSynthesizing] = useState(false);
   const [isScoringTake2, setIsScoringTake2] = useState(false);
+  const [apiNotice, setApiNotice] = useState<string | null>(null);
 
   const take1BlobRef = useRef<Blob | null>(null);
   const take1BackendIdRef = useRef<string | undefined>(undefined);
@@ -34,8 +35,9 @@ export default function App() {
     const preset = getScenarioPreset('investor_pitch');
     take1BlobRef.current = blob;
     take1BackendIdRef.current = undefined;
+    setApiNotice(null);
     setIsProcessing(true);
-    setProcessingStage('Analyzing your pitch…');
+    setProcessingStage('Uploading & analyzing with Gemini…');
 
     try {
       const { diagnosis, backendSessionId } = await runDiagnosisPipeline({
@@ -48,7 +50,7 @@ export default function App() {
 
       let futureAudioUrl: string | null = null;
       if (autoClone) {
-        setProcessingStage('Cloning & generating Future You…');
+        setProcessingStage('Cloning your voice with ElevenLabs…');
         try {
           const preview = await generateFutureYouPreview({
             blob,
@@ -58,7 +60,8 @@ export default function App() {
             backendSessionId,
           });
           futureAudioUrl = preview.futureAudioUrl;
-        } catch {
+        } catch (err) {
+          setApiNotice(err instanceof Error ? `Voice clone note: ${err.message}` : 'Voice clone unavailable');
           futureAudioUrl = null;
         }
       }
@@ -76,8 +79,10 @@ export default function App() {
       });
       setTakeNumber(2);
       setStep('compare');
-    } catch {
-      // Graceful local fallback
+    } catch (err) {
+      setApiNotice(
+        err instanceof Error ? `Using local fallback (${err.message})` : 'Using local fallback'
+      );
       const { diagnosis } = await runDiagnosisPipeline({
         blob,
         scenarioId: 'investor_pitch',
@@ -224,6 +229,13 @@ export default function App() {
       </header>
 
       <main>
+        {apiNotice && (
+          <div className="mx-auto mt-3 max-w-xl px-4">
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-center text-xs text-amber-200">
+              {apiNotice}
+            </div>
+          </div>
+        )}
         {step === 'record' && (
           <RecordStep
             autoClone={autoClone}

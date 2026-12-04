@@ -15,7 +15,7 @@ export function loadSettings(): StudioSettings {
     if (raw) {
       const parsed = JSON.parse(raw);
       return {
-        backendUrl: parsed.backendUrl ?? DEFAULT_BACKEND_URL,
+        backendUrl: parsed.backendUrl?.trim() || DEFAULT_BACKEND_URL,
         geminiApiKey: parsed.geminiApiKey ?? '',
         elevenLabsApiKey: parsed.elevenLabsApiKey ?? '',
         stripeCheckoutUrl: parsed.stripeCheckoutUrl ?? '',
