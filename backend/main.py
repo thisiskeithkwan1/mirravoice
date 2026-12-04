@@ -119,6 +119,36 @@ async def upload_raw_audio(session_id: str, request: Request) -> dict[str, Any]:
     return {"ok": True, "bytes": len(body)}
 
 
+def _build_annotated_future(script: str) -> list[dict[str, str]]:
+    import re
+    parts = re.split(r"(\s+—\s+|\.\.\.\s*|\.\s+)", script.strip())
+    tokens: list[dict[str, str]] = []
+    for part in parts:
+        if not part or not part.strip():
+            continue
+        if "—" in part or "..." in part:
+            tokens.append({"text": "0.7s pause", "type": "pause"})
+        elif part.strip() == ".":
+            tokens.append({"text": "0.6s pause", "type": "pause"})
+        else:
+            words = part.strip().split()
+            for i, w in enumerate(words):
+                if i == len(words) - 1 and len(w) > 4:
+                    tokens.append({"text": w, "type": "power"})
+                else:
+                    tokens.append({"text": w, "type": "normal"})
+    return tokens
+
+
+def _build_annotated_original(transcript: str) -> list[dict[str, str]]:
+    fillers = {"um", "uh", "like", "basically", "actually", "literally", "totally", "maybe", "sorry", "you"}
+    tokens: list[dict[str, str]] = []
+    for w in transcript.strip().split():
+        clean = "".join(ch for ch in w.lower() if ch.isalpha())
+        tokens.append({"text": w, "type": "filler" if clean in fillers else "normal"})
+    return tokens
+
+
 async def _run_gemini_diagnosis(
     clean_mp3: Path,
     scenario: str,
@@ -158,7 +188,6 @@ async def _run_gemini_diagnosis(
             }
         ],
         "coachingCallouts": [
-            f"Normalized to -16 LUFS ({prep_duration}s) with noise floor {noise_db} dBFS.",
             "Add a 0.7s pause before your headline takeaway to double perceived authority.",
             "Land downward at the end of declarative sentences.",
         ],
@@ -185,9 +214,13 @@ async def _run_gemini_diagnosis(
 
     b64 = base64.b64encode(clean_mp3.read_bytes()).decode("ascii")
     prompt = (
-        f"You are MirraVoice's executive vocal coach. Analyze this {scenario} audio clip.\n"
-        "Return strict JSON with keys: transcript, previewScript (35-45 words using em-dashes/ellipses for pauses), "
-        "wordUpgrades (max 2 objects with before/after/reason), coachingCallouts (max 3 concise strings)."
+        f"You are MirraVoice's executive vocal coach. Listen closely to this {scenario} audio recording and evaluate BOTH vocal delivery and word choice.\n"
+        "Return STRICT JSON with these exact keys:\n"
+        "- transcript: verbatim speech preserving filler words (um, uh, like, basically).\n"
+        "- previewScript: a crisp, punchy 25-40 word (~12-18s) spoken rewrite of their exact product/message, using em-dashes (—) or ellipses (...) where they should pause.\n"
+        "- metrics: object with integer scores 0-100 based on their ACTUAL vocal delivery in the audio: { \"pacing\": int, \"pauseControl\": int, \"vocalEnergy\": int }. Be honest and differentiating (a hesitant/rushed take should score 45-68; a poised, clear, well-paced take should score 78-95).\n"
+        "- coachingCallouts: array of EXACTLY 2 short, punchy 1-sentence tips (max 14 words each).\n"
+        "- wordUpgrades: array of 1-2 objects with { before, after, reason }."
     )
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
@@ -209,10 +242,25 @@ async def _run_gemini_diagnosis(
         text = data["candidates"][0]["content"]["parts"][0]["text"]
         parsed = json.loads(text)
 
-    fallback["transcript"] = parsed.get("transcript", fallback["transcript"])
-    fallback["previewScript"] = parsed.get("previewScript", fallback["previewScript"])
+    transcript = parsed.get("transcript", fallback["transcript"])
+    preview_script = parsed.get("previewScript", fallback["previewScript"])
+    raw_metrics = parsed.get("metrics") or {}
+    pacing = max(30, min(98, int(raw_metrics.get("pacing", fallback["metrics"]["pacing"]))))
+    pause_ctrl = max(30, min(98, int(raw_metrics.get("pauseControl", fallback["metrics"]["pauseControl"]))))
+    energy = max(30, min(98, int(raw_metrics.get("vocalEnergy", fallback["metrics"]["vocalEnergy"]))))
+
+    fallback["transcript"] = transcript
+    fallback["previewScript"] = preview_script
+    fallback["annotatedOriginal"] = _build_annotated_original(transcript)
+    fallback["annotatedFuture"] = _build_annotated_future(preview_script)
+    fallback["metrics"] = {"pacing": pacing, "pauseControl": pause_ctrl, "vocalEnergy": energy}
+    fallback["futureMetrics"] = {
+        "pacing": max(90, min(98, pacing + 22)),
+        "pauseControl": max(92, min(98, pause_ctrl + 26)),
+        "vocalEnergy": max(89, min(97, energy + 18)),
+    }
     fallback["wordUpgrades"] = parsed.get("wordUpgrades", fallback["wordUpgrades"])[:2]
-    fallback["coachingCallouts"] = parsed.get("coachingCallouts", fallback["coachingCallouts"])[:3]
+    fallback["coachingCallouts"] = parsed.get("coachingCallouts", fallback["coachingCallouts"])[:2]
     return fallback
 
 
