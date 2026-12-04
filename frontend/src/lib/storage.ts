@@ -7,13 +7,23 @@ const KEYS = {
   SESSIONS: 'mirravoice_sessions_v1',
 };
 
+export const DEFAULT_BACKEND_URL = 'https://wkt3h3mvws.us-east-1.awsapprunner.com';
+
 export function loadSettings(): StudioSettings {
   try {
     const raw = localStorage.getItem(KEYS.SETTINGS);
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        backendUrl: parsed.backendUrl ?? DEFAULT_BACKEND_URL,
+        geminiApiKey: parsed.geminiApiKey ?? '',
+        elevenLabsApiKey: parsed.elevenLabsApiKey ?? '',
+        stripeCheckoutUrl: parsed.stripeCheckoutUrl ?? '',
+      };
+    }
   } catch {}
   return {
-    backendUrl: '',
+    backendUrl: DEFAULT_BACKEND_URL,
     geminiApiKey: '',
     elevenLabsApiKey: '',
     stripeCheckoutUrl: '',

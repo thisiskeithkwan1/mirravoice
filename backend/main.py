@@ -4,8 +4,9 @@ import os
 import shutil
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
+import boto3
 import httpx
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -23,9 +24,13 @@ ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_MAX_VOICE_SLOTS = int(os.getenv("ELEVENLABS_MAX_VOICE_SLOTS", "25"))
 MIN_AUDIO_DURATION_SEC = float(os.getenv("MIN_AUDIO_DURATION_SEC", "5.0"))
 
+S3_BUCKET = os.getenv("S3_BUCKET", "").strip()
+AWS_REGION = os.getenv("AWS_REGION", "us-east-1").strip()
+s3_client = boto3.client("s3", region_name=AWS_REGION) if S3_BUCKET else None
+
 db = Database(DATABASE_PATH)
 
-app = FastAPI(title="MirraVoice API", version="0.1.0")
+app = FastAPI(title="MirraVoice API", version="0.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("CORS_ORIGINS", "*").split(","),
@@ -38,16 +43,32 @@ app.add_middleware(
 class CreateSessionReq(BaseModel):
     scenario: str = "investor_pitch"
     user_id: str = "anon"
+    content_type: str = "audio/webm"
 
 
 class PreviewReq(BaseModel):
     consent_accepted: bool
 
 
+def _presign_get(key_or_path: Optional[str], fallback_route: str) -> Optional[str]:
+    if not key_or_path:
+        return None
+    if s3_client and S3_BUCKET and key_or_path.startswith("s3://"):
+        key = key_or_path.replace(f"s3://{S3_BUCKET}/", "", 1)
+        return s3_client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": S3_BUCKET, "Key": key},
+            ExpiresIn=900,  # 15-minute signed URL
+        )
+    return fallback_route
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
+        "s3_bucket": S3_BUCKET or None,
+        "region": AWS_REGION,
         "gemini_configured": bool(GEMINI_API_KEY),
         "elevenlabs_configured": bool(ELEVENLABS_API_KEY),
     }
@@ -56,6 +77,20 @@ def health() -> dict[str, Any]:
 @app.post("/api/v1/sessions")
 def create_session(req: CreateSessionReq) -> dict[str, Any]:
     session_id = f"sess_{uuid.uuid4().hex[:12]}"
+    if s3_client and S3_BUCKET:
+        s3_key = f"raw/{req.user_id}/{session_id}.audio"
+        db.create_session(session_id, req.user_id, req.scenario, f"s3://{S3_BUCKET}/{s3_key}")
+        upload_url = s3_client.generate_presigned_url(
+            "put_object",
+            Params={"Bucket": S3_BUCKET, "Key": s3_key},
+            ExpiresIn=300,  # 5-minute presigned PUT URL
+        )
+        return {
+            "session_id": session_id,
+            "upload_url": upload_url,
+            "storage": "s3",
+        }
+
     raw_dir = STORAGE_DIR / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
     raw_path = raw_dir / f"{session_id}.audio"
@@ -63,6 +98,7 @@ def create_session(req: CreateSessionReq) -> dict[str, Any]:
     return {
         "session_id": session_id,
         "upload_url": f"/api/v1/uploads/{session_id}",
+        "storage": "local",
     }
 
 
@@ -83,7 +119,13 @@ async def upload_raw_audio(session_id: str, request: Request) -> dict[str, Any]:
     return {"ok": True, "bytes": len(body)}
 
 
-async def _run_gemini_diagnosis(clean_mp3: Path, scenario: str, prep_duration: float, noise_db: float, is_noisy: bool) -> dict[str, Any]:
+async def _run_gemini_diagnosis(
+    clean_mp3: Path,
+    scenario: str,
+    prep_duration: float,
+    noise_db: float,
+    is_noisy: bool,
+) -> dict[str, Any]:
     fallback = {
         "transcript": "Recorded high-stakes take ready for Future You synthesis.",
         "annotatedOriginal": [
@@ -179,9 +221,19 @@ async def _job_diagnose(session_id: str) -> None:
     if not sess:
         return
     try:
-        raw_path = Path(sess["raw_path"])
-        clean_path = STORAGE_DIR / "clean" / f"{session_id}.mp3"
-        prep = clean_and_normalize_audio(raw_path, clean_path)
+        tmp_dir = STORAGE_DIR / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        raw_loc = sess["raw_path"]
+
+        if s3_client and S3_BUCKET and raw_loc.startswith("s3://"):
+            raw_key = raw_loc.replace(f"s3://{S3_BUCKET}/", "", 1)
+            local_raw = tmp_dir / f"{session_id}.raw"
+            s3_client.download_file(S3_BUCKET, raw_key, str(local_raw))
+        else:
+            local_raw = Path(raw_loc)
+
+        local_clean = STORAGE_DIR / "clean" / f"{session_id}.mp3"
+        prep = clean_and_normalize_audio(local_raw, local_clean)
         if prep.duration_sec < MIN_AUDIO_DURATION_SEC:
             db.update_session(
                 session_id,
@@ -197,10 +249,23 @@ async def _job_diagnose(session_id: str) -> None:
             prep.noise_floor_db,
             prep.is_noisy,
         )
+
+        if s3_client and S3_BUCKET:
+            clean_key = f"clean/{sess['user_id']}/{session_id}.mp3"
+            s3_client.upload_file(
+                str(local_clean),
+                S3_BUCKET,
+                clean_key,
+                ExtraArgs={"ContentType": "audio/mpeg"},
+            )
+            clean_ref = f"s3://{S3_BUCKET}/{clean_key}"
+        else:
+            clean_ref = str(local_clean)
+
         db.update_session(
             session_id,
             status="diagnosed",
-            clean_path=str(prep.clean_mp3_path),
+            clean_path=clean_ref,
             is_noisy=1 if prep.is_noisy else 0,
             audio_sha256=prep.sha256,
             diagnosis=diagnosis,
@@ -224,83 +289,98 @@ async def _job_preview(session_id: str, ip_address: str) -> None:
     if not sess or not sess.get("clean_path"):
         return
     try:
-        clean_path = Path(sess["clean_path"])
+        clean_ref = sess["clean_path"]
+        local_clean = STORAGE_DIR / "clean" / f"{session_id}.mp3"
+        local_clean.parent.mkdir(parents=True, exist_ok=True)
+        if not local_clean.exists() and s3_client and S3_BUCKET and clean_ref.startswith("s3://"):
+            clean_key = clean_ref.replace(f"s3://{S3_BUCKET}/", "", 1)
+            s3_client.download_file(S3_BUCKET, clean_key, str(local_clean))
+
         db.log_consent(
             session_id=session_id,
             user_id=sess["user_id"],
             ip_address=ip_address,
-            clean_audio_key=str(clean_path),
+            clean_audio_key=clean_ref,
             audio_sha256=sess.get("audio_sha256") or "",
         )
 
         future_dir = STORAGE_DIR / "previews"
         future_dir.mkdir(parents=True, exist_ok=True)
-        future_path = future_dir / f"{session_id}_future.mp3"
+        local_future = future_dir / f"{session_id}_future.mp3"
+        char_cost = 0
 
         if not ELEVENLABS_API_KEY:
-            # Local dev fallback when ElevenLabs key is absent
-            shutil.copyfile(clean_path, future_path)
-            db.update_session(session_id, status="preview_ready", future_path=str(future_path))
-            return
+            shutil.copyfile(local_clean, local_future)
+        else:
+            headers = {"xi-api-key": ELEVENLABS_API_KEY}
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                stale_voice = db.get_lru_eviction_candidate(ELEVENLABS_MAX_VOICE_SLOTS)
+                if stale_voice:
+                    await client.delete(
+                        f"https://api.elevenlabs.io/v1/voices/{stale_voice}", headers=headers
+                    )
+                    db.delete_voice_cache(stale_voice)
 
-        headers = {"xi-api-key": ELEVENLABS_API_KEY}
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            # 1. Enforce LRU voice slot cap
-            stale_voice = db.get_lru_eviction_candidate(ELEVENLABS_MAX_VOICE_SLOTS)
-            if stale_voice:
-                await client.delete(f"https://api.elevenlabs.io/v1/voices/{stale_voice}", headers=headers)
-                db.delete_voice_cache(stale_voice)
+                form_data = {"name": f"u_{sess['user_id'][:8]}_{session_id[-4:]}"}
+                if sess.get("is_noisy"):
+                    form_data["remove_background_noise"] = "true"
 
-            # 2. Instant Voice Clone (only enable remove_background_noise if is_noisy)
-            form_data = {"name": f"u_{sess['user_id'][:8]}_{session_id[-4:]}"}
-            if sess.get("is_noisy"):
-                form_data["remove_background_noise"] = "true"
+                with local_clean.open("rb") as f:
+                    clone_res = await client.post(
+                        "https://api.elevenlabs.io/v1/voices/add",
+                        headers=headers,
+                        data=form_data,
+                        files={"files": ("clean.mp3", f, "audio/mpeg")},
+                    )
+                clone_res.raise_for_status()
+                clone_json = clone_res.json()
+                if clone_json.get("requires_verification"):
+                    db.update_session(
+                        session_id,
+                        status="failed",
+                        error="Audio matched a protected voiceprint — please record a fresh 20s take.",
+                    )
+                    return
 
-            with clean_path.open("rb") as f:
-                clone_res = await client.post(
-                    "https://api.elevenlabs.io/v1/voices/add",
-                    headers=headers,
-                    data=form_data,
-                    files={"files": ("clean.mp3", f, "audio/mpeg")},
+                voice_id = clone_json["voice_id"]
+                db.upsert_voice_cache(voice_id, sess["user_id"])
+
+                preview_script = (sess.get("diagnosis") or {}).get(
+                    "previewScript",
+                    "Most founders lose the room in the first fifteen seconds — not because of their idea, but because of how they deliver it.",
                 )
-            clone_res.raise_for_status()
-            clone_json = clone_res.json()
-            if clone_json.get("requires_verification"):
-                db.update_session(
-                    session_id,
-                    status="failed",
-                    error="Audio matched a protected voiceprint — please record a fresh 20s take.",
-                )
-                return
-
-            voice_id = clone_json["voice_id"]
-            db.upsert_voice_cache(voice_id, sess["user_id"])
-
-            # 3. Synthesize Future You with eleven_v4 (stability 0.45, similarity_boost 0.75)
-            preview_script = (sess.get("diagnosis") or {}).get(
-                "previewScript",
-                "Most founders lose the room in the first fifteen seconds — not because of their idea, but because of how they deliver it.",
-            )
-            tts_res = await client.post(
-                f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128",
-                headers={**headers, "Content-Type": "application/json"},
-                json={
-                    "text": preview_script,
-                    "model_id": "eleven_v4",
-                    "voice_settings": {
-                        "stability": 0.45,
-                        "similarity_boost": 0.75,
+                tts_res = await client.post(
+                    f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128",
+                    headers={**headers, "Content-Type": "application/json"},
+                    json={
+                        "text": preview_script,
+                        "model_id": "eleven_v4",
+                        "voice_settings": {
+                            "stability": 0.45,
+                            "similarity_boost": 0.75,
+                        },
                     },
-                },
+                )
+                tts_res.raise_for_status()
+                char_cost = int(tts_res.headers.get("x-character-count", "0") or "0")
+                local_future.write_bytes(tts_res.content)
+
+        if s3_client and S3_BUCKET:
+            future_key = f"previews/{sess['user_id']}/{session_id}_future.mp3"
+            s3_client.upload_file(
+                str(local_future),
+                S3_BUCKET,
+                future_key,
+                ExtraArgs={"ContentType": "audio/mpeg"},
             )
-            tts_res.raise_for_status()
-            char_cost = int(tts_res.headers.get("x-character-count", "0") or "0")
-            future_path.write_bytes(tts_res.content)
+            future_ref = f"s3://{S3_BUCKET}/{future_key}"
+        else:
+            future_ref = str(local_future)
 
         db.update_session(
             session_id,
             status="preview_ready",
-            future_path=str(future_path),
+            future_path=future_ref,
             character_cost=char_cost,
         )
     except Exception as exc:
@@ -337,8 +417,8 @@ def get_session(session_id: str) -> dict[str, Any]:
         "scenario": sess["scenario"],
         "status": sess["status"],
         "diagnosis": sess.get("diagnosis"),
-        "original_url": f"/api/v1/media/{session_id}/original" if sess.get("clean_path") else None,
-        "future_url": f"/api/v1/media/{session_id}/future" if sess.get("future_path") else None,
+        "original_url": _presign_get(sess.get("clean_path"), f"/api/v1/media/{session_id}/original"),
+        "future_url": _presign_get(sess.get("future_path"), f"/api/v1/media/{session_id}/future"),
         "character_cost": sess.get("character_cost", 0),
         "error": sess.get("error"),
     }
